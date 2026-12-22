@@ -43,32 +43,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var review *admissionv1.AdmissionReview
-	func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				h.logger.Error("处理 AdmissionReview 时发生 panic，按 fail-open 放行", "panic", rec)
-				review = allowReview()
-			}
-		}()
-		review = h.handleRequest(r)
-	}()
+	review := h.handleRequest(r)
 	writeReview(w, review, h.logger)
 }
 
-func (h *Handler) handleRequest(r *http.Request) *admissionv1.AdmissionReview {
+func (h *Handler) handleRequest(r *http.Request) (review *admissionv1.AdmissionReview) {
+	var req *admissionv1.AdmissionRequest
+	defer func() {
+		if rec := recover(); rec != nil {
+			h.logger.Error("处理 AdmissionReview 时发生 panic，按 fail-open 放行", "panic", rec)
+			review = allowReview()
+			if req != nil {
+				review.Response.UID = req.UID
+			}
+		}
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
 		h.logger.Error("读取 AdmissionReview 请求体失败，按 fail-open 放行", "error", err)
 		return allowReview()
 	}
 
-	var review admissionv1.AdmissionReview
-	if err := json.Unmarshal(body, &review); err != nil {
+	var parsed admissionv1.AdmissionReview
+	if err := json.Unmarshal(body, &parsed); err != nil {
 		h.logger.Error("解析 AdmissionReview 失败，按 fail-open 放行", "error", err)
 		return allowReview()
 	}
-	return h.handleReview(&review)
+	req = parsed.Request
+	return h.handleReview(&parsed)
 }
 
 func (h *Handler) handleReview(review *admissionv1.AdmissionReview) *admissionv1.AdmissionReview {

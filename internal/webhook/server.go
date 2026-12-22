@@ -27,6 +27,18 @@ func NewCertReloader(certFile, keyFile string, logger *slog.Logger) *CertReloade
 	return &CertReloader{certFile: certFile, keyFile: keyFile, logger: logger}
 }
 
+// Validate 在启动时加载并校验证书与私钥文件，同时预热缓存。
+func (r *CertReloader) Validate() error {
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return fmt.Errorf("加载 TLS 证书失败: %w", err)
+	}
+	r.mu.Lock()
+	r.cache = &cert
+	r.mu.Unlock()
+	return nil
+}
+
 // GetCertificate 实现 tls.Config.GetCertificate。
 func (r *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
@@ -57,6 +69,9 @@ func NewWebhookServer(addr string, handler http.Handler, reloader *CertReloader)
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 		TLSConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS13,
 			GetCertificate: reloader.GetCertificate,
@@ -70,5 +85,8 @@ func NewHealthServer(addr string, handler http.Handler) *http.Server {
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 }

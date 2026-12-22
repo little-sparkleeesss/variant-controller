@@ -332,6 +332,18 @@ variants:
 	}
 }
 
+func TestWebhookPanicFailOpenPreservesUID(t *testing.T) {
+	// nil store 会在 evaluate 中触发 panic，验证 panic 恢复路径仍回填 request UID。
+	handler := NewHandler(nil, testLogger())
+	resp := sendReview(t, handler, makeReview(t, admissionv1.Create, testPod()))
+	if resp.UID != types.UID("uid-1") {
+		t.Fatalf("panic 恢复后应保留 request UID，得到 %q", resp.UID)
+	}
+	if resp.Patch != nil {
+		t.Fatal("panic 恢复后不应返回 patch")
+	}
+}
+
 func TestWebhookFailOpenOnInternalErrors(t *testing.T) {
 	store := testStore(t, map[string]bool{}, `
 variants:
