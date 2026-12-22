@@ -1,0 +1,4 @@
+# 忽略本地构建缓存与产物
+.cache/
+/variant-controller
+*.test
