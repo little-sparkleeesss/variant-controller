@@ -127,8 +127,10 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 
 		expectedVariant := variant.Name
 		expectedHash := variant.Hash()
-		appliedVariant, hasAppliedVariant := pod.Annotations[config.AppliedVariantAnnotationKey]
+		appliedVariant := pod.Annotations[config.AppliedVariantAnnotationKey]
 		appliedHash := pod.Annotations[config.AppliedHashAnnotationKey]
+		// 空值注解不能视为曾被变体成功改写，否则模板误写空注解时会绕过基线检查与冷却。
+		hasAppliedVariant := appliedVariant != ""
 
 		if hasAppliedVariant && appliedVariant == expectedVariant && appliedHash == expectedHash {
 			continue
@@ -160,9 +162,18 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 		}
 
 		log = log.With("expected-variant", expectedVariant, "expected-hash", expectedHash)
-		if err := r.client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
+		deleteOpts := metav1.DeleteOptions{}
+		if pod.UID != "" {
+			uid := pod.UID
+			deleteOpts.Preconditions = &metav1.Preconditions{UID: &uid}
+		}
+		if err := r.client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOpts); err != nil {
 			if apierrors.IsNotFound(err) {
 				log.Debug("Pod 已不存在，无需删除")
+				continue
+			}
+			if apierrors.IsConflict(err) {
+				log.Debug("Pod 已被同名新实例替换，跳过删除")
 				continue
 			}
 			log.Error("删除过期 Pod 失败", "error", err)

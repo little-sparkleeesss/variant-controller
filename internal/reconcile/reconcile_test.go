@@ -177,7 +177,7 @@ variants:
 		t.Fatalf("ns-b profile 不应受影响: %s", got)
 	}
 
-	// 恢复合法配置后再验证 ConfigMap 缺失时保留旧配置。
+	// 恢复合法配置后再验证 ConfigMap 不存在时按空配置处理。
 	cmA.Data = map[string]string{"app": nsAProfile}
 	if _, err := client.CoreV1().ConfigMaps("ns-a").Update(ctx, cmA, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -190,7 +190,7 @@ variants:
 		t.Fatalf("ns-a 恢复合法配置后应重新加载: %s", got)
 	}
 
-	// ConfigMap 缺失：保留旧配置。
+	// ConfigMap 不存在（NotFound）：视为该命名空间没有 profile，不保留旧配置。
 	if err := client.CoreV1().ConfigMaps("ns-a").Delete(ctx, "variant-profiles", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -199,10 +199,22 @@ variants:
 	}
 	snap = store.Load()
 	if !snap.ProfilesLoaded["ns-a"] {
-		t.Fatal("ns-a 应保留已加载标记")
+		t.Fatal("ns-a 应保持已加载标记")
 	}
+	if _, ok := snap.Profiles["ns-a"]["app"]; ok {
+		t.Fatal("ConfigMap 不存在后不应保留旧的 ns-a profile")
+	}
+
+	// 重新创建 ConfigMap 以继续后续用例。
+	if _, err := client.CoreV1().ConfigMaps("ns-a").Create(ctx, profilesConfigMap("ns-a", map[string]string{"app": nsAProfile}), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := refresher.Refresh(ctx); err != nil {
+		t.Fatalf("重新创建 ConfigMap 后 Refresh 失败: %v", err)
+	}
+	snap = store.Load()
 	if got := snap.Profiles["ns-a"]["app"].Variants[0].Name; got != "a-variant" {
-		t.Fatalf("ConfigMap 缺失后应保留旧的 ns-a profile: %s", got)
+		t.Fatalf("重新创建 ConfigMap 后应重新加载: %s", got)
 	}
 
 	// capabilities 整体解析失败：保留上一次有效配置，仍保持就绪。
@@ -314,6 +326,56 @@ func TestRefresherAPIErrorKeepsPreviousSnapshot(t *testing.T) {
 	}
 	if !after.Ready || !after.CapabilityValues["arm64"] {
 		t.Fatal("保留的快照内容不应变化")
+	}
+}
+
+func TestRefresherEnabledNamespaceWithoutConfigMap(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		enabledNamespace("ns-empty"),
+		capabilitiesConfigMap(testCapabilitiesYAML),
+		readyNode("node1", map[string]string{"kubernetes.io/arch": "arm64"}),
+	)
+	refresher, store := newTestRefresher(client)
+	if err := refresher.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh 失败: %v", err)
+	}
+	snap := store.Load()
+	if snap.ProfilesLoaded["ns-empty"] {
+		t.Fatal("从未成功加载过 profile 的命名空间不应标记为已加载")
+	}
+	if len(snap.Profiles["ns-empty"]) != 0 {
+		t.Fatalf("不应有 profile: %v", snap.Profiles["ns-empty"])
+	}
+}
+
+func TestRefresherProfileTransientErrorRetainsPrevious(t *testing.T) {
+	client := fake.NewSimpleClientset(
+		enabledNamespace("ns-a"),
+		capabilitiesConfigMap(testCapabilitiesYAML),
+		profilesConfigMap("ns-a", map[string]string{"app": testProfilesYAML}),
+		readyNode("node1", map[string]string{"kubernetes.io/arch": "arm64"}),
+	)
+	refresher, store := newTestRefresher(client)
+	ctx := context.Background()
+	if err := refresher.Refresh(ctx); err != nil {
+		t.Fatalf("首次 Refresh 失败: %v", err)
+	}
+	client.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		get := action.(k8stesting.GetAction)
+		if get.GetNamespace() == "ns-a" && get.GetName() == "variant-profiles" {
+			return true, nil, io.ErrUnexpectedEOF
+		}
+		return false, nil, nil
+	})
+	if err := refresher.Refresh(ctx); err != nil {
+		t.Fatalf("第二次 Refresh 失败: %v", err)
+	}
+	snap := store.Load()
+	if !snap.ProfilesLoaded["ns-a"] {
+		t.Fatal("读取失败后 ns-a 应保持已加载标记")
+	}
+	if snap.Profiles["ns-a"]["app"] == nil {
+		t.Fatal("瞬时读取失败应保留上一次有效 profile")
 	}
 }
 
@@ -595,6 +657,7 @@ func TestReconcilerFailedDeleteDoesNotConsumeLimit(t *testing.T) {
 	}{
 		{name: "删除失败", error: apierrors.NewInternalError(io.ErrUnexpectedEOF)},
 		{name: "Pod 不存在", error: apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "a")},
+		{name: "同名 Pod 已被替换", error: apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "a", io.ErrUnexpectedEOF)},
 	}
 
 	for _, tc := range cases {
@@ -627,6 +690,55 @@ func TestReconcilerFailedDeleteDoesNotConsumeLimit(t *testing.T) {
 				t.Fatal("达到单轮删除上限后 c 应保留")
 			}
 		})
+	}
+}
+
+func TestReconcilerDeleteUsesUIDPreconditionAndSkipsConflict(t *testing.T) {
+	store, _ := newReconcilerSnapshot(t, map[string]bool{"nvidia": true}, reconcilerProfileYAML, nil)
+	pod := makePod("ns", "p", "repo:v1", map[string]string{config.ProfileAnnotationKey: "app"}, makeOwner("owner-1"))
+	pod.UID = types.UID("uid-old")
+	client := fake.NewSimpleClientset(pod)
+	var got metav1.DeleteOptions
+	client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		got = action.(k8stesting.DeleteAction).GetDeleteOptions()
+		return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, "p", io.ErrUnexpectedEOF)
+	})
+	reconciler := NewReconciler(client, store, ReconcilerOptions{MaxDeletionsPerRound: 10, BaselineDeleteCooldown: 5 * time.Minute}, discardLogger())
+	if err := reconciler.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce 失败: %v", err)
+	}
+	if got.Preconditions == nil || got.Preconditions.UID == nil || *got.Preconditions.UID != types.UID("uid-old") {
+		t.Fatalf("删除请求应带 Pod UID 前置条件，得到 %+v", got.Preconditions)
+	}
+	if podDeleted(t, client, "ns", "p") {
+		t.Fatal("删除冲突时不应删除 Pod")
+	}
+}
+
+func TestReconcilerEmptyAppliedVariantTreatedAsBaseline(t *testing.T) {
+	profileYAML := `
+variants:
+  - name: cuda
+    requires: []
+    containers:
+      main:
+        imageSuffix: "-cuda"
+`
+	store, _ := newReconcilerSnapshot(t, map[string]bool{}, profileYAML, nil)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	pod := makePod("ns", "empty-applied", "repo@sha256:abcdef", map[string]string{
+		config.ProfileAnnotationKey:        "app",
+		config.AppliedVariantAnnotationKey: "",
+		config.AppliedHashAnnotationKey:    "old-hash",
+	}, makeOwner("owner-1"))
+	client := fake.NewSimpleClientset(pod)
+	reconciler := NewReconciler(client, store, ReconcilerOptions{MaxDeletionsPerRound: 10, BaselineDeleteCooldown: 5 * time.Minute}, discardLogger())
+	reconciler.now = func() time.Time { return now }
+	if err := reconciler.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if podDeleted(t, client, "ns", "empty-applied") {
+		t.Fatal("空 variant-applied 应视为基线 Pod，不可应用时不应删除")
 	}
 }
 

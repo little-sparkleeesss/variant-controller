@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 
@@ -112,7 +113,7 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 		}
 	}
 
-	// 4. 加载各启用命名空间的 variant-profiles；缺失/失败时保留该命名空间上一次有效配置。
+	// 4. 加载各启用命名空间的 variant-profiles；ConfigMap 不存在时视为空配置，读取失败时保留该命名空间上一次有效配置。
 	profiles := make(map[string]map[string]*config.Profile, len(enabled))
 	profilesLoaded := make(map[string]bool, len(enabled))
 	namespaces := make([]string, 0, len(enabled))
@@ -124,6 +125,17 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 	for _, ns := range namespaces {
 		profileCM, err := r.client.CoreV1().ConfigMaps(ns).Get(ctx, r.opts.ProfilesConfigMapName, metav1.GetOptions{})
 		if err != nil {
+			if apierrors.IsNotFound(err) {
+				r.logger.Warn("命名空间 profile ConfigMap 不存在，按空配置处理",
+					"namespace", ns,
+					"configmap", r.opts.ProfilesConfigMapName,
+				)
+				if r.profilesLoaded[ns] {
+					profiles[ns] = map[string]*config.Profile{}
+					profilesLoaded[ns] = true
+				}
+				continue
+			}
 			r.logger.Error("加载命名空间 profile ConfigMap 失败，保留上一次有效配置",
 				"namespace", ns,
 				"configmap", r.opts.ProfilesConfigMapName,
@@ -169,7 +181,7 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 	return nil
 }
 
-// retainProfiles 在某命名空间配置文件缺失或整体非法时保留上一次有效配置。
+// retainProfiles 在某命名空间配置文件读取失败（非 NotFound）时保留上一次有效配置。
 func retainProfiles(ns string, r *Refresher, profiles map[string]map[string]*config.Profile, profilesLoaded map[string]bool) {
 	if !r.profilesLoaded[ns] {
 		return
