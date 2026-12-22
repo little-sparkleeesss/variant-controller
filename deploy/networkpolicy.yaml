@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: variant-controller
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: variant-controller
+  policyTypes:
+    - Ingress
+  ingress:
+    # k3s 中 apiserver 运行在宿主网络，必须允许其访问 webhook 的 8443 端口。
+    # 参考清单为便于开箱使用允许所有来源；生产可按集群节点 CIDR 收紧 from。
+    - ports:
+        - protocol: TCP
+          port: 8443
+    # 允许 kubelet 健康检查探针访问 8081。
+    - ports:
+        - protocol: TCP
+          port: 8081

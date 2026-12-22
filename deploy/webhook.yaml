@@ -1,0 +1,33 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: variant-controller
+  annotations:
+    # cert-manager cainjector 将 Certificate 的 CA 注入 caBundle。
+    cert-manager.io/inject-ca-from: variant-controller/variant-controller-tls
+  labels:
+    app.kubernetes.io/name: variant-controller
+webhooks:
+  - name: pods.variant-controller.svc
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    reinvocationPolicy: Never
+    timeoutSeconds: 5
+    namespaceSelector:
+      matchExpressions:
+        - key: variant-enabled
+          operator: In
+          values: ["true"]
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+    clientConfig:
+      service:
+        namespace: variant-controller
+        name: variant-controller
+        path: /mutate
+        port: 8443

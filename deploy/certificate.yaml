@@ -1,0 +1,60 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: variant-controller-selfsigned
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+spec:
+  selfSigned: {}
+---
+# 自签名根证书，用作签发 webhook 服务证书的 CA。
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: variant-controller-ca
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+spec:
+  isCA: true
+  commonName: variant-controller-ca
+  secretName: variant-controller-ca
+  issuerRef:
+    name: variant-controller-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: variant-controller-ca-issuer
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+spec:
+  ca:
+    secretName: variant-controller-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: variant-controller-tls
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+spec:
+  secretName: variant-controller-tls
+  issuerRef:
+    name: variant-controller-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+  dnsNames:
+    - variant-controller.variant-controller.svc
+    - variant-controller.variant-controller.svc.cluster.local
+  privateKey:
+    algorithm: ECDSA
+    size: 256

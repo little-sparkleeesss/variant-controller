@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: variant-capabilities
+  namespace: variant-controller
+  labels:
+    app.kubernetes.io/name: variant-controller
+data:
+  capabilities.yaml: |
+    nvidia-gpu:
+      anyOf:
+        - dra:
+            driver: gpu.nvidia.com
+            extendedResource: nvidia.com/gpu
+            deviceAttributes:
+              type: gpu
+        - nodeResource:
+            name: nvidia.com/gpu
+            min: "1"
+    intel-gpu:
+      anyOf:
+        - nodeResource:
+            name: gpu.intel.com/i915
+            min: "1"
+    arm64:
+      anyOf:
+        - nodeLabel:
+            kubernetes.io/arch: arm64
+    amd64:
+      anyOf:
+        - nodeLabel:
+            kubernetes.io/arch: amd64
