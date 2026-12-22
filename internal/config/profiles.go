@@ -1,0 +1,344 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+)
+
+var variantNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
+
+type rawProfile struct {
+	Variants []rawVariant `json:"variants"`
+}
+
+type rawVariant struct {
+	Name         string                  `json:"name"`
+	Requires     []string                `json:"requires,omitempty"`
+	Containers   map[string]rawContainer `json:"containers,omitempty"`
+	NodeSelector map[string]string       `json:"nodeSelector,omitempty"`
+	Tolerations  []corev1.Toleration     `json:"tolerations,omitempty"`
+}
+
+type rawContainer struct {
+	Image       string            `json:"image,omitempty"`
+	ImageSuffix string            `json:"imageSuffix,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Requests    map[string]string `json:"requests,omitempty"`
+	Limits      map[string]string `json:"limits,omitempty"`
+}
+
+// ParseProfile 解析单个 profile 的 YAML 内容并做完整校验。
+// 返回错误表示该 profile 非法，调用方应跳过它而不影响其他 profile。
+func ParseProfile(data []byte, caps Capabilities) (*Profile, error) {
+	jsonData, err := yamlToJSONObject(data)
+	if err != nil {
+		return nil, fmt.Errorf("profile 顶层解析失败: %w", err)
+	}
+
+	var raw rawProfile
+	if err := decodeStrictJSON(jsonData, &raw); err != nil {
+		return nil, fmt.Errorf("profile 结构非法: %w", err)
+	}
+
+	profile := &Profile{Variants: make([]*Variant, 0, len(raw.Variants))}
+	seenNames := make(map[string]struct{}, len(raw.Variants))
+
+	for i, rv := range raw.Variants {
+		variant, err := parseVariant(rv, caps)
+		if err != nil {
+			return nil, fmt.Errorf("variants[%d]: %w", i, err)
+		}
+		if _, exists := seenNames[variant.Name]; exists {
+			return nil, fmt.Errorf("变体名 %q 重复", variant.Name)
+		}
+		seenNames[variant.Name] = struct{}{}
+		variant.hash = variant.ComputeHash()
+		profile.Variants = append(profile.Variants, variant)
+	}
+	return profile, nil
+}
+
+// ParseProfiles 解析一个 ConfigMap data 中的所有 profile。
+// 每个 key 独立解析，单个非法只跳过该 profile；返回每个非法 profile 的错误供调用方记录日志。
+func ParseProfiles(data map[string]string, caps Capabilities) (map[string]*Profile, []error) {
+	profiles := make(map[string]*Profile, len(data))
+	var errs []error
+	for _, name := range sortedStringKeys(data) {
+		profile, err := ParseProfile([]byte(data[name]), caps)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("profile %q 配置非法: %w", name, err))
+			continue
+		}
+		profiles[name] = profile
+	}
+	return profiles, errs
+}
+
+func parseVariant(rv rawVariant, caps Capabilities) (*Variant, error) {
+	if rv.Name == "" {
+		return nil, errors.New("name 不能为空")
+	}
+	if !variantNamePattern.MatchString(rv.Name) {
+		return nil, fmt.Errorf("name %q 必须匹配 [a-z0-9-]+", rv.Name)
+	}
+
+	requires := make([]string, len(rv.Requires))
+	copy(requires, rv.Requires)
+	sort.Strings(requires)
+	for _, capabilityName := range requires {
+		if capabilityName == "" {
+			return nil, errors.New("requires 中存在空能力名")
+		}
+		if _, ok := caps[capabilityName]; !ok {
+			return nil, fmt.Errorf("引用了未定义的 capability %q", capabilityName)
+		}
+	}
+
+	containers, err := normalizeContainers(rv.Containers)
+	if err != nil {
+		return nil, err
+	}
+
+	var nodeSelector map[string]string
+	if len(rv.NodeSelector) > 0 {
+		nodeSelector = make(map[string]string, len(rv.NodeSelector))
+		for k, v := range rv.NodeSelector {
+			if k == "" {
+				return nil, errors.New("nodeSelector 的 key 不能为空")
+			}
+			nodeSelector[k] = v
+		}
+	}
+
+	var tolerations []corev1.Toleration
+	if len(rv.Tolerations) > 0 {
+		tolerations = make([]corev1.Toleration, 0, len(rv.Tolerations))
+		for i, t := range rv.Tolerations {
+			if err := validateToleration(t); err != nil {
+				return nil, fmt.Errorf("tolerations[%d]: %w", i, err)
+			}
+			tolerations = append(tolerations, *t.DeepCopy())
+		}
+	}
+
+	return &Variant{
+		Name:         rv.Name,
+		Requires:     requires,
+		Containers:   containers,
+		NodeSelector: nodeSelector,
+		Tolerations:  tolerations,
+	}, nil
+}
+
+func normalizeContainers(raw map[string]rawContainer) (map[string]ContainerOverride, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	result := make(map[string]ContainerOverride, len(raw))
+	for _, name := range sortedStringKeys(raw) {
+		if name == "" {
+			return nil, errors.New("containers 中的容器名不能为空")
+		}
+		rc := raw[name]
+		if rc.Image != "" && rc.ImageSuffix != "" {
+			return nil, fmt.Errorf("容器 %q 不能同时设置 image 和 imageSuffix", name)
+		}
+
+		var env map[string]string
+		if len(rc.Env) > 0 {
+			env = make(map[string]string, len(rc.Env))
+			for _, k := range sortedStringKeys(rc.Env) {
+				if k == "" {
+					return nil, fmt.Errorf("容器 %q 的 env 中存在空变量名", name)
+				}
+				env[k] = rc.Env[k]
+			}
+		}
+
+		requests, limits, err := normalizeResources(rc.Requests, rc.Limits)
+		if err != nil {
+			return nil, fmt.Errorf("容器 %q: %w", name, err)
+		}
+
+		result[name] = ContainerOverride{
+			Image:       rc.Image,
+			ImageSuffix: rc.ImageSuffix,
+			Env:         env,
+			Requests:    requests,
+			Limits:      limits,
+		}
+	}
+	return result, nil
+}
+
+// normalizeResources 校验并规范化 requests/limits。
+// 扩展资源（key 包含 "/"）要求 requests 与 limits 相等，只写一边时自动补齐另一边；
+// 其他资源只按配置保留对应字段，不互相补齐。
+func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]string, map[string]string, error) {
+	reqQty := make(map[string]resource.Quantity, len(rawRequests))
+	limQty := make(map[string]resource.Quantity, len(rawLimits))
+
+	for _, k := range sortedStringKeys(rawRequests) {
+		if k == "" {
+			return nil, nil, errors.New("requests 中的资源名不能为空")
+		}
+		q, err := resource.ParseQuantity(rawRequests[k])
+		if err != nil {
+			return nil, nil, fmt.Errorf("requests[%q] 不是合法 Quantity: %w", k, err)
+		}
+		reqQty[k] = q
+	}
+	for _, k := range sortedStringKeys(rawLimits) {
+		if k == "" {
+			return nil, nil, errors.New("limits 中的资源名不能为空")
+		}
+		q, err := resource.ParseQuantity(rawLimits[k])
+		if err != nil {
+			return nil, nil, fmt.Errorf("limits[%q] 不是合法 Quantity: %w", k, err)
+		}
+		limQty[k] = q
+	}
+
+	keysSet := make(map[string]struct{}, len(reqQty)+len(limQty))
+	for k := range reqQty {
+		keysSet[k] = struct{}{}
+	}
+	for k := range limQty {
+		keysSet[k] = struct{}{}
+	}
+	keys := make([]string, 0, len(keysSet))
+	for k := range keysSet {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var requests, limits map[string]string
+	for _, name := range keys {
+		rq, hasReq := reqQty[name]
+		lq, hasLim := limQty[name]
+
+		if strings.Contains(name, "/") {
+			if hasReq && hasLim && rq.Cmp(lq) != 0 {
+				return nil, nil, fmt.Errorf("扩展资源 %q 的 requests(%s) 与 limits(%s) 必须相等", name, rq.String(), lq.String())
+			}
+			chosen := rq
+			if !hasReq {
+				chosen = lq
+			}
+			if requests == nil {
+				requests = make(map[string]string)
+			}
+			if limits == nil {
+				limits = make(map[string]string)
+			}
+			canonical := chosen.String()
+			requests[name] = canonical
+			limits[name] = canonical
+			continue
+		}
+
+		if hasReq {
+			if requests == nil {
+				requests = make(map[string]string)
+			}
+			requests[name] = rq.String()
+		}
+		if hasLim {
+			if limits == nil {
+				limits = make(map[string]string)
+			}
+			limits[name] = lq.String()
+		}
+	}
+	return requests, limits, nil
+}
+
+func validateToleration(t corev1.Toleration) error {
+	switch t.Operator {
+	case "", corev1.TolerationOpEqual, corev1.TolerationOpExists:
+	default:
+		return fmt.Errorf("operator %q 非法", t.Operator)
+	}
+	switch t.Effect {
+	case "", corev1.TaintEffectNoSchedule, corev1.TaintEffectPreferNoSchedule, corev1.TaintEffectNoExecute:
+	default:
+		return fmt.Errorf("effect %q 非法", t.Effect)
+	}
+	if t.TolerationSeconds != nil && *t.TolerationSeconds < 0 {
+		return errors.New("tolerationSeconds 不能为负数")
+	}
+	return nil
+}
+
+type canonicalVariant struct {
+	Name         string                       `json:"name"`
+	Requires     []string                     `json:"requires"`
+	Containers   map[string]ContainerOverride `json:"containers"`
+	NodeSelector map[string]string            `json:"nodeSelector"`
+	Tolerations  []corev1.Toleration          `json:"tolerations"`
+}
+
+func (v *Variant) canonicalJSON() []byte {
+	requires := make([]string, len(v.Requires))
+	copy(requires, v.Requires)
+	sort.Strings(requires)
+
+	containers := v.Containers
+	if containers == nil {
+		containers = map[string]ContainerOverride{}
+	}
+	nodeSelector := v.NodeSelector
+	if nodeSelector == nil {
+		nodeSelector = map[string]string{}
+	}
+	tolerations := v.Tolerations
+	if tolerations == nil {
+		tolerations = []corev1.Toleration{}
+	}
+
+	canonical := canonicalVariant{
+		Name:         v.Name,
+		Requires:     requires,
+		Containers:   containers,
+		NodeSelector: nodeSelector,
+		Tolerations:  tolerations,
+	}
+	data, err := json.Marshal(canonical)
+	if err != nil {
+		// 结构体仅包含基础类型与 JSON 友好的 k8s 类型，正常不会失败。
+		panic(fmt.Sprintf("序列化规范化变体失败: %v", err))
+	}
+	return data
+}
+
+// ComputeHash 返回变体规范化 JSON 的 SHA-256 十六进制字符串。
+func (v *Variant) ComputeHash() string {
+	sum := sha256.Sum256(v.canonicalJSON())
+	return hex.EncodeToString(sum[:])
+}
+
+// Hash 返回解析时计算的哈希；若变体不是通过解析构建的则即时计算。
+func (v *Variant) Hash() string {
+	if v.hash != "" {
+		return v.hash
+	}
+	return v.ComputeHash()
+}
+
+func sortedStringKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
