@@ -113,6 +113,31 @@ func applyContainer(container *corev1.Container, override config.ContainerOverri
 			container.Resources.Limits[corev1.ResourceName(resourceName)] = qty
 		}
 	}
+	if err := validateRequestsLimits(container); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateRequestsLimits 校验合并后的容器资源满足 requests <= limits（Kubernetes 的要求）。
+func validateRequestsLimits(container *corev1.Container) error {
+	names := make([]string, 0, len(container.Resources.Requests))
+	for name := range container.Resources.Requests {
+		names = append(names, string(name))
+	}
+	sort.Strings(names)
+	for _, raw := range names {
+		name := corev1.ResourceName(raw)
+		limit, ok := container.Resources.Limits[name]
+		if !ok {
+			continue
+		}
+		request := container.Resources.Requests[name]
+		if request.Cmp(limit) > 0 {
+			return fmt.Errorf("容器 %q 资源 %q 的 requests(%s) 不能大于 limits(%s)",
+				container.Name, name, request.String(), limit.String())
+		}
+	}
 	return nil
 }
 
@@ -170,6 +195,13 @@ func containsToleration(existing []corev1.Toleration, target *corev1.Toleration)
 }
 
 func tolerationsEqual(a, b *corev1.Toleration) bool {
-	// 比较所有字段（包括指向 tolerationSeconds 的值）。
-	return reflect.DeepEqual(*a, *b)
+	// 比较所有字段（包括指向 tolerationSeconds 的值）；省略的 operator 视为 Kubernetes 默认的 Equal。
+	return reflect.DeepEqual(normalizeToleration(*a), normalizeToleration(*b))
+}
+
+func normalizeToleration(t corev1.Toleration) corev1.Toleration {
+	if t.Operator == "" {
+		t.Operator = corev1.TolerationOpEqual
+	}
+	return t
 }

@@ -215,6 +215,73 @@ func quantityString(q resource.Quantity) string {
 	return q.String()
 }
 
+func TestApplyRejectsRequestsGreaterThanLimits(t *testing.T) {
+	cases := []struct {
+		name      string
+		podReqs   corev1.ResourceList
+		podLimits corev1.ResourceList
+		override  config.ContainerOverride
+	}{
+		{
+			name:     "变体 limits 小于 Pod 已有 requests",
+			podReqs:  corev1.ResourceList{"cpu": resource.MustParse("2")},
+			override: config.ContainerOverride{Limits: map[string]string{"cpu": "1"}},
+		},
+		{
+			name:      "变体 requests 大于 Pod 已有 limits",
+			podLimits: corev1.ResourceList{"cpu": resource.MustParse("1")},
+			override:  config.ContainerOverride{Requests: map[string]string{"cpu": "2"}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := basePod()
+			pod.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Requests: tc.podReqs,
+				Limits:   tc.podLimits,
+			}
+			_, _, err := Apply(pod, &config.Variant{
+				Name:       "v",
+				Containers: map[string]config.ContainerOverride{"main": tc.override},
+			})
+			if err == nil {
+				t.Fatal("合并后 requests 大于 limits 应返回错误")
+			}
+		})
+	}
+}
+
+func TestApplyDedupesTolerationWithDefaultedOperator(t *testing.T) {
+	cases := []struct {
+		name            string
+		podOperator     corev1.TolerationOperator
+		variantOperator corev1.TolerationOperator
+	}{
+		{name: "Pod 已默认 Equal，变体省略 operator", podOperator: corev1.TolerationOpEqual, variantOperator: ""},
+		{name: "Pod 省略 operator，变体显式 Equal", podOperator: "", variantOperator: corev1.TolerationOpEqual},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := basePod()
+			pod.Spec.Tolerations = []corev1.Toleration{{
+				Key: "gpu", Operator: tc.podOperator, Effect: corev1.TaintEffectNoSchedule,
+			}}
+			mutated, _, err := Apply(pod, &config.Variant{
+				Name: "v",
+				Tolerations: []corev1.Toleration{{
+					Key: "gpu", Operator: tc.variantOperator, Effect: corev1.TaintEffectNoSchedule,
+				}},
+			})
+			if err != nil {
+				t.Fatalf("Apply 失败: %v", err)
+			}
+			if len(mutated.Spec.Tolerations) != 1 {
+				t.Fatalf("省略的 operator 应视为 Equal 去重，得到 %+v", mutated.Spec.Tolerations)
+			}
+		})
+	}
+}
+
 func TestApplyMissingContainerAndInitContainers(t *testing.T) {
 	pod := basePod()
 	variant := &config.Variant{
