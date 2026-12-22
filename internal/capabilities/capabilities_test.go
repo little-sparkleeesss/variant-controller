@@ -1,6 +1,7 @@
 package capabilities
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"testing"
@@ -293,5 +294,50 @@ func TestDRABoolAndIntAttributes(t *testing.T) {
 	got := Evaluate(caps, inputs, discardLogger())
 	if !got["c"] {
 		t.Fatal("bool/int 属性转换后应能匹配")
+	}
+}
+
+type captureHandler struct {
+	records []slog.Record
+}
+
+func (h *captureHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *captureHandler) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+
+func (h *captureHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h *captureHandler) WithGroup(string) slog.Handler { return h }
+
+func TestUnsupportedDRAAttributeLoggedAtDebugOnly(t *testing.T) {
+	handler := &captureHandler{}
+	logger := slog.New(handler)
+	caps := config.Capabilities{
+		"c": {AnyOf: []config.Predicate{{DRA: &config.DRA{
+			Driver:           "d",
+			DeviceAttributes: map[string]string{"type": "gpu"},
+		}}}},
+	}
+	inputs := Inputs{
+		Nodes: []corev1.Node{makeNode("n1", true, false, nil, nil)},
+		ResourceSlices: []resourcev1.ResourceSlice{makeSlice("d", "n1", false, resourcev1.Device{
+			Name:       "dev",
+			Attributes: map[resourcev1.QualifiedName]resourcev1.DeviceAttribute{"type": versionAttr("gpu")},
+		})},
+	}
+	got := Evaluate(caps, inputs, logger)
+	if got["c"] {
+		t.Fatal("不支持的属性类型应视为不匹配")
+	}
+	if len(handler.records) == 0 {
+		t.Fatal("应记录一条 debug 日志")
+	}
+	for _, record := range handler.records {
+		if record.Level != slog.LevelDebug {
+			t.Fatalf("不支持的 DRA 属性类型只应记录 debug 日志，得到 %s", record.Level)
+		}
 	}
 }

@@ -153,7 +153,7 @@ func deviceMatches(capName string, device resourcev1.Device, required map[string
 		}
 		actual, supported := attributeToString(attr)
 		if !supported {
-			logger.Warn("DRA 设备属性类型不受支持，视为不匹配",
+			logger.Debug("DRA 设备属性类型不受支持，视为不匹配",
 				"capability", capName,
 				"device", device.Name,
 				"attribute", k,
