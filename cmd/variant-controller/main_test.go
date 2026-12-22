@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"flag"
 	"testing"
 	"time"
 )
@@ -55,6 +57,40 @@ func TestParseOptionsEnvAndFlagPriority(t *testing.T) {
 	}
 	if opts.ListenAddr != ":10443" || opts.ResyncPeriod != time.Minute || opts.MaxDeletionsPerRound != 7 || opts.LogLevel != "warn" {
 		t.Fatalf("flag 应覆盖环境变量: %+v", opts)
+	}
+}
+
+func TestParseOptionsInvalidEnvOverriddenByFlag(t *testing.T) {
+	env := envMap(map[string]string{
+		"VARIANT_CONTROLLER_RESYNC_PERIOD":            "bad",
+		"VARIANT_CONTROLLER_MAX_DELETIONS_PER_ROUND":  "bad",
+		"VARIANT_CONTROLLER_BASELINE_DELETE_COOLDOWN": "bad",
+	})
+	opts, err := parseOptions([]string{
+		"--resync-period=30s",
+		"--max-deletions-per-round=5",
+		"--baseline-delete-cooldown=1m",
+	}, env)
+	if err != nil {
+		t.Fatalf("flag 显式覆盖非法环境变量时应成功: %v", err)
+	}
+	if opts.ResyncPeriod != 30*time.Second || opts.MaxDeletionsPerRound != 5 || opts.BaselineDeleteCooldown != time.Minute {
+		t.Fatalf("flag 值未生效: %+v", opts)
+	}
+
+	if _, err := parseOptions([]string{"--resync-period=30s"}, envMap(map[string]string{
+		"VARIANT_CONTROLLER_MAX_DELETIONS_PER_ROUND": "bad",
+	})); err == nil {
+		t.Fatal("未被 flag 覆盖的非法环境变量仍应报错")
+	}
+}
+
+func TestParseOptionsHelpIgnoresInvalidEnv(t *testing.T) {
+	_, err := parseOptions([]string{"--help"}, envMap(map[string]string{
+		"VARIANT_CONTROLLER_RESYNC_PERIOD": "bad",
+	}))
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("--help 应返回 flag.ErrHelp，得到 %v", err)
 	}
 }
 

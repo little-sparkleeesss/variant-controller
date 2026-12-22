@@ -91,6 +91,9 @@ func run(args []string, lookupEnv func(string) (string, bool)) error {
 
 	webhookHandler := webhook.NewHandler(store, logger)
 	certReloader := webhook.NewCertReloader(opts.TLSCertFile, opts.TLSKeyFile, logger)
+	if err := certReloader.Validate(); err != nil {
+		return err
+	}
 	webhookServer := webhook.NewWebhookServer(opts.ListenAddr, webhookHandler, certReloader)
 	healthServer := webhook.NewHealthServer(opts.HealthAddr, webhook.NewHealthHandler(store, logger))
 
@@ -149,8 +152,6 @@ func run(args []string, lookupEnv func(string) (string, bool)) error {
 
 func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options, error) {
 	var opts options
-	var err error
-
 	opts.ListenAddr = envString(lookupEnv, "VARIANT_CONTROLLER_LISTEN_ADDR", ":8443")
 	opts.HealthAddr = envString(lookupEnv, "VARIANT_CONTROLLER_HEALTH_ADDR", ":8081")
 	opts.TLSCertFile = envString(lookupEnv, "VARIANT_CONTROLLER_TLS_CERT_FILE", "/tls/tls.crt")
@@ -158,14 +159,25 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	opts.CapabilitiesConfigMap = envString(lookupEnv, "VARIANT_CONTROLLER_CAPABILITIES_CONFIGMAP", "variant-controller/variant-capabilities")
 	opts.CapabilitiesKey = envString(lookupEnv, "VARIANT_CONTROLLER_CAPABILITIES_KEY", "capabilities.yaml")
 	opts.ProfilesConfigMap = envString(lookupEnv, "VARIANT_CONTROLLER_PROFILES_CONFIGMAP", "variant-profiles")
-	if opts.ResyncPeriod, err = envDuration(lookupEnv, "VARIANT_CONTROLLER_RESYNC_PERIOD", 15*time.Second); err != nil {
-		return options{}, err
+	opts.ResyncPeriod = 15 * time.Second
+	opts.MaxDeletionsPerRound = 10
+	opts.BaselineDeleteCooldown = 5 * time.Minute
+	// 环境变量解析失败时先记录，待 flag 解析后仅在对应 flag 未显式指定时报错（flag 优先，且不阻断 --help）。
+	envErrs := map[string]error{}
+	if d, err := envDuration(lookupEnv, "VARIANT_CONTROLLER_RESYNC_PERIOD", opts.ResyncPeriod); err != nil {
+		envErrs["resync-period"] = err
+	} else {
+		opts.ResyncPeriod = d
 	}
-	if opts.MaxDeletionsPerRound, err = envInt(lookupEnv, "VARIANT_CONTROLLER_MAX_DELETIONS_PER_ROUND", 10); err != nil {
-		return options{}, err
+	if n, err := envInt(lookupEnv, "VARIANT_CONTROLLER_MAX_DELETIONS_PER_ROUND", opts.MaxDeletionsPerRound); err != nil {
+		envErrs["max-deletions-per-round"] = err
+	} else {
+		opts.MaxDeletionsPerRound = n
 	}
-	if opts.BaselineDeleteCooldown, err = envDuration(lookupEnv, "VARIANT_CONTROLLER_BASELINE_DELETE_COOLDOWN", 5*time.Minute); err != nil {
-		return options{}, err
+	if d, err := envDuration(lookupEnv, "VARIANT_CONTROLLER_BASELINE_DELETE_COOLDOWN", opts.BaselineDeleteCooldown); err != nil {
+		envErrs["baseline-delete-cooldown"] = err
+	} else {
+		opts.BaselineDeleteCooldown = d
 	}
 	opts.LogLevel = envString(lookupEnv, "VARIANT_CONTROLLER_LOG_LEVEL", "info")
 	opts.Kubeconfig = envString(lookupEnv, "VARIANT_CONTROLLER_KUBECONFIG", "")
@@ -186,6 +198,16 @@ func parseOptions(args []string, lookupEnv func(string) (string, bool)) (options
 	fs.StringVar(&opts.Kubeconfig, "kubeconfig", opts.Kubeconfig, "可选 kubeconfig 路径；为空时使用 in-cluster 配置")
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
+	}
+
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+	for _, name := range []string{"resync-period", "max-deletions-per-round", "baseline-delete-cooldown"} {
+		if err, ok := envErrs[name]; ok && !setFlags[name] {
+			return options{}, err
+		}
 	}
 
 	if opts.ListenAddr == "" {
