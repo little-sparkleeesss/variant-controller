@@ -195,6 +195,9 @@ func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]st
 		if err != nil {
 			return nil, nil, fmt.Errorf("requests[%q] 不是合法 Quantity: %w", k, err)
 		}
+		if q.Sign() < 0 {
+			return nil, nil, fmt.Errorf("requests[%q] 不能为负数: %s", k, rawRequests[k])
+		}
 		reqQty[k] = q
 	}
 	for _, k := range sortedStringKeys(rawLimits) {
@@ -204,6 +207,9 @@ func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]st
 		q, err := resource.ParseQuantity(rawLimits[k])
 		if err != nil {
 			return nil, nil, fmt.Errorf("limits[%q] 不是合法 Quantity: %w", k, err)
+		}
+		if q.Sign() < 0 {
+			return nil, nil, fmt.Errorf("limits[%q] 不能为负数: %s", k, rawLimits[k])
 		}
 		limQty[k] = q
 	}

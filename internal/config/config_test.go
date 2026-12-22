@@ -222,6 +222,28 @@ variants:
 			yaml: strings.Replace(base, `"1"`, `"abc"`, 1),
 			want: "Quantity",
 		},
+		"requests 为负数": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        requests:
+          cpu: "-1"
+`,
+			want: "不能为负数",
+		},
+		"limits 为负数": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          memory: "-128Mi"
+`,
+			want: "不能为负数",
+		},
 		"扩展资源 requests 与 limits 不同": {
 			yaml: strings.Replace(base, `limits:
           nvidia.com/gpu: "1"`, `requests:
