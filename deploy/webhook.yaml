@@ -30,4 +30,4 @@ webhooks:
         namespace: variant-controller
         name: variant-controller
         path: /mutate
-        port: 8443
+        port: 443
