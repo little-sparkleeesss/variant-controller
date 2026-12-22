@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 var variantNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
@@ -111,9 +112,16 @@ func parseVariant(rv rawVariant, caps Capabilities) (*Variant, error) {
 	var nodeSelector map[string]string
 	if len(rv.NodeSelector) > 0 {
 		nodeSelector = make(map[string]string, len(rv.NodeSelector))
-		for k, v := range rv.NodeSelector {
+		for _, k := range sortedStringKeys(rv.NodeSelector) {
+			v := rv.NodeSelector[k]
 			if k == "" {
 				return nil, errors.New("nodeSelector 的 key 不能为空")
+			}
+			if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+				return nil, fmt.Errorf("nodeSelector 的 key %q 非法: %s", k, strings.Join(errs, "; "))
+			}
+			if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+				return nil, fmt.Errorf("nodeSelector[%q] 的 value %q 非法: %s", k, v, strings.Join(errs, "; "))
 			}
 			nodeSelector[k] = v
 		}
@@ -126,7 +134,12 @@ func parseVariant(rv rawVariant, caps Capabilities) (*Variant, error) {
 			if err := validateToleration(t); err != nil {
 				return nil, fmt.Errorf("tolerations[%d]: %w", i, err)
 			}
-			tolerations = append(tolerations, *t.DeepCopy())
+			normalized := *t.DeepCopy()
+			// Kubernetes 默认将省略的 operator 视为 Equal，统一规范化以便去重和 hash 一致。
+			if normalized.Operator == "" {
+				normalized.Operator = corev1.TolerationOpEqual
+			}
+			tolerations = append(tolerations, normalized)
 		}
 	}
 
@@ -160,6 +173,9 @@ func normalizeContainers(raw map[string]rawContainer) (map[string]ContainerOverr
 				if k == "" {
 					return nil, fmt.Errorf("容器 %q 的 env 中存在空变量名", name)
 				}
+				if errs := validation.IsEnvVarName(k); len(errs) > 0 {
+					return nil, fmt.Errorf("容器 %q 的 env 变量名 %q 非法: %s", name, k, strings.Join(errs, "; "))
+				}
 				env[k] = rc.Env[k]
 			}
 		}
@@ -181,37 +197,16 @@ func normalizeContainers(raw map[string]rawContainer) (map[string]ContainerOverr
 }
 
 // normalizeResources 校验并规范化 requests/limits。
-// 扩展资源（key 包含 "/"）要求 requests 与 limits 相等，只写一边时自动补齐另一边；
-// 其他资源只按配置保留对应字段，不互相补齐。
+// 扩展资源（key 包含 "/"）要求 requests 与 limits 相等且为整数，只写一边时自动补齐另一边；
+// 其他资源只按配置保留对应字段，不互相补齐，但两边都配置时必须满足 requests <= limits。
 func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]string, map[string]string, error) {
-	reqQty := make(map[string]resource.Quantity, len(rawRequests))
-	limQty := make(map[string]resource.Quantity, len(rawLimits))
-
-	for _, k := range sortedStringKeys(rawRequests) {
-		if k == "" {
-			return nil, nil, errors.New("requests 中的资源名不能为空")
-		}
-		q, err := resource.ParseQuantity(rawRequests[k])
-		if err != nil {
-			return nil, nil, fmt.Errorf("requests[%q] 不是合法 Quantity: %w", k, err)
-		}
-		if q.Sign() < 0 {
-			return nil, nil, fmt.Errorf("requests[%q] 不能为负数: %s", k, rawRequests[k])
-		}
-		reqQty[k] = q
+	reqQty, err := parseResourceList(rawRequests, "requests")
+	if err != nil {
+		return nil, nil, err
 	}
-	for _, k := range sortedStringKeys(rawLimits) {
-		if k == "" {
-			return nil, nil, errors.New("limits 中的资源名不能为空")
-		}
-		q, err := resource.ParseQuantity(rawLimits[k])
-		if err != nil {
-			return nil, nil, fmt.Errorf("limits[%q] 不是合法 Quantity: %w", k, err)
-		}
-		if q.Sign() < 0 {
-			return nil, nil, fmt.Errorf("limits[%q] 不能为负数: %s", k, rawLimits[k])
-		}
-		limQty[k] = q
+	limQty, err := parseResourceList(rawLimits, "limits")
+	if err != nil {
+		return nil, nil, err
 	}
 
 	keysSet := make(map[string]struct{}, len(reqQty)+len(limQty))
@@ -252,6 +247,10 @@ func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]st
 			continue
 		}
 
+		if hasReq && hasLim && rq.Cmp(lq) > 0 {
+			return nil, nil, fmt.Errorf("资源 %q 的 requests(%s) 不能大于 limits(%s)", name, rq.String(), lq.String())
+		}
+
 		if hasReq {
 			if requests == nil {
 				requests = make(map[string]string)
@@ -268,6 +267,35 @@ func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]st
 	return requests, limits, nil
 }
 
+func parseResourceList(raw map[string]string, field string) (map[string]resource.Quantity, error) {
+	quantities := make(map[string]resource.Quantity, len(raw))
+	for _, k := range sortedStringKeys(raw) {
+		if k == "" {
+			return nil, fmt.Errorf("%s 中的资源名不能为空", field)
+		}
+		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+			return nil, fmt.Errorf("%s 中的资源名 %q 非法: %s", field, k, strings.Join(errs, "; "))
+		}
+		q, err := resource.ParseQuantity(raw[k])
+		if err != nil {
+			return nil, fmt.Errorf("%s[%q] 不是合法 Quantity: %w", field, k, err)
+		}
+		if q.Sign() < 0 {
+			return nil, fmt.Errorf("%s[%q] 不能为负数: %s", field, k, raw[k])
+		}
+		if strings.Contains(k, "/") && !isIntegerQuantity(q) {
+			return nil, fmt.Errorf("%s[%q] 扩展资源的值必须是整数: %s", field, k, raw[k])
+		}
+		quantities[k] = q
+	}
+	return quantities, nil
+}
+
+// isIntegerQuantity 判断 Quantity 是否为整数（与 Kubernetes 对扩展资源 "must be an integer" 的校验口径一致）。
+func isIntegerQuantity(q resource.Quantity) bool {
+	return q.MilliValue()%1000 == 0
+}
+
 func validateToleration(t corev1.Toleration) error {
 	switch t.Operator {
 	case "", corev1.TolerationOpEqual, corev1.TolerationOpExists:
@@ -279,8 +307,30 @@ func validateToleration(t corev1.Toleration) error {
 	default:
 		return fmt.Errorf("effect %q 非法", t.Effect)
 	}
-	if t.TolerationSeconds != nil && *t.TolerationSeconds < 0 {
-		return errors.New("tolerationSeconds 不能为负数")
+	if t.TolerationSeconds != nil {
+		if *t.TolerationSeconds < 0 {
+			return errors.New("tolerationSeconds 不能为负数")
+		}
+		if t.Effect != corev1.TaintEffectNoExecute {
+			return errors.New("设置 tolerationSeconds 时 effect 必须为 NoExecute")
+		}
+	}
+	if t.Key != "" {
+		if errs := validation.IsQualifiedName(t.Key); len(errs) > 0 {
+			return fmt.Errorf("key %q 非法: %s", t.Key, strings.Join(errs, "; "))
+		}
+	}
+	if t.Value != "" {
+		if errs := validation.IsValidLabelValue(t.Value); len(errs) > 0 {
+			return fmt.Errorf("value %q 非法: %s", t.Value, strings.Join(errs, "; "))
+		}
+	}
+	if t.Operator == corev1.TolerationOpExists {
+		if t.Value != "" {
+			return errors.New("operator 为 Exists 时 value 必须为空")
+		}
+	} else if t.Key == "" {
+		return errors.New("operator 为 Equal 时 key 不能为空")
 	}
 	return nil
 }

@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 const validCapabilitiesYAML = `
@@ -273,6 +275,112 @@ variants:
 `,
 			want: "effect",
 		},
+		"标准资源 requests 大于 limits": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        requests:
+          cpu: "2"
+        limits:
+          cpu: "1"
+`,
+			want: "不能大于",
+		},
+		"非法资源名": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          "bad resource": "1"
+`,
+			want: "资源名",
+		},
+		"扩展资源非整数": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          nvidia.com/gpu: "500m"
+`,
+			want: "整数",
+		},
+		"非法 env 名": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        env:
+          "A B": "x"
+`,
+			want: "变量名",
+		},
+		"非法 nodeSelector key": {
+			yaml: `
+variants:
+  - name: v1
+    nodeSelector:
+      "bad key": "v"
+`,
+			want: "nodeSelector 的 key",
+		},
+		"非法 nodeSelector value": {
+			yaml: `
+variants:
+  - name: v1
+    nodeSelector:
+      foo: "bad value"
+`,
+			want: "nodeSelector",
+		},
+		"toleration Exists 带 value": {
+			yaml: `
+variants:
+  - name: v1
+    tolerations:
+      - key: gpu
+        operator: Exists
+        value: x
+`,
+			want: "value 必须为空",
+		},
+		"toleration Equal 空 key": {
+			yaml: `
+variants:
+  - name: v1
+    tolerations:
+      - operator: Equal
+`,
+			want: "key 不能为空",
+		},
+		"toleration 非法 key": {
+			yaml: `
+variants:
+  - name: v1
+    tolerations:
+      - key: "bad key"
+        operator: Exists
+`,
+			want: "key",
+		},
+		"tolerationSeconds 非 NoExecute": {
+			yaml: `
+variants:
+  - name: v1
+    tolerations:
+      - key: gpu
+        operator: Exists
+        effect: NoSchedule
+        tolerationSeconds: 30
+`,
+			want: "NoExecute",
+		},
 	}
 
 	for name, tc := range cases {
@@ -376,6 +484,26 @@ variants:
 `)
 	if tolOrder1.Hash() == tolOrder2.Hash() {
 		t.Fatal("tolerations 顺序应影响 hash")
+	}
+
+	tolOmittedOp := parse(`
+variants:
+  - name: v
+    tolerations:
+      - key: a
+`)
+	tolExplicitOp := parse(`
+variants:
+  - name: v
+    tolerations:
+      - key: a
+        operator: Equal
+`)
+	if tolOmittedOp.Tolerations[0].Operator != corev1.TolerationOpEqual {
+		t.Fatalf("省略的 operator 应规范化为 Equal，得到 %q", tolOmittedOp.Tolerations[0].Operator)
+	}
+	if tolOmittedOp.Hash() != tolExplicitOp.Hash() {
+		t.Fatal("省略 operator 与显式 Equal 应得到相同 hash")
 	}
 
 	differentImage := parse(`
