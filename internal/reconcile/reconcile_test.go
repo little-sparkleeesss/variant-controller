@@ -158,20 +158,39 @@ variants:
 		t.Fatalf("ns-b profile 不应受影响: %s", got)
 	}
 
-	// ns-a 的 ConfigMap 内容整体非法：保留上一次有效配置。
+	// ns-a 的 ConfigMap 内容全部非法，逐个跳过。
 	cmA.Data = map[string]string{"app": "variants: [invalid"}
 	if _, err := client.CoreV1().ConfigMaps("ns-a").Update(ctx, cmA, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := refresher.Refresh(ctx); err != nil {
-		t.Fatalf("整体非法 Refresh 失败: %v", err)
+		t.Fatalf("内容非法 Refresh 失败: %v", err)
+	}
+	snap = store.Load()
+	if !snap.ProfilesLoaded["ns-a"] {
+		t.Fatal("ns-a 应保持已加载标记")
+	}
+	if _, ok := snap.Profiles["ns-a"]["app"]; ok {
+		t.Fatal("全部 profile 非法时不应保留旧的 ns-a profile")
+	}
+	if got := snap.Profiles["ns-b"]["app"].Variants[0].Name; got != "b-variant" {
+		t.Fatalf("ns-b profile 不应受影响: %s", got)
+	}
+
+	// 恢复合法配置后再验证 ConfigMap 缺失时保留旧配置。
+	cmA.Data = map[string]string{"app": nsAProfile}
+	if _, err := client.CoreV1().ConfigMaps("ns-a").Update(ctx, cmA, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := refresher.Refresh(ctx); err != nil {
+		t.Fatalf("恢复配置 Refresh 失败: %v", err)
 	}
 	snap = store.Load()
 	if got := snap.Profiles["ns-a"]["app"].Variants[0].Name; got != "a-variant" {
-		t.Fatalf("ConfigMap 内容整体非法时应保留旧的 ns-a profile: %s", got)
+		t.Fatalf("ns-a 恢复合法配置后应重新加载: %s", got)
 	}
 
-	// ConfigMap 缺失：同样保留旧配置。
+	// ConfigMap 缺失：保留旧配置。
 	if err := client.CoreV1().ConfigMaps("ns-a").Delete(ctx, "variant-profiles", metav1.DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}

@@ -137,12 +137,6 @@ func (r *Refresher) Refresh(ctx context.Context) error {
 		for _, perr := range profileErrs {
 			r.logger.Error("profile 配置非法，跳过该 profile", "namespace", ns, "error", perr)
 		}
-		// 非空 ConfigMap 但没有任何合法 profile：视为整体解析失败，保留上一次有效配置。
-		if len(profileCM.Data) > 0 && len(nsProfiles) == 0 && len(profileErrs) > 0 {
-			r.logger.Error("命名空间 profile 配置整体非法，保留上一次有效配置", "namespace", ns)
-			retainProfiles(ns, r, profiles, profilesLoaded)
-			continue
-		}
 		profiles[ns] = nsProfiles
 		profilesLoaded[ns] = true
 	}
