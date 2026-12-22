@@ -161,7 +161,6 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 
 		log = log.With("expected-variant", expectedVariant, "expected-hash", expectedHash)
 		if err := r.client.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil {
-			deleted++
 			if apierrors.IsNotFound(err) {
 				log.Debug("Pod 已不存在，无需删除")
 				continue

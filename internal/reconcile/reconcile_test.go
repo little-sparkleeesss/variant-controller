@@ -11,6 +11,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -563,6 +564,50 @@ func TestReconcilerMaxDeletionsPerRound(t *testing.T) {
 	}
 	if deleted != 1 {
 		t.Fatalf("单轮最多删除 1 个 Pod，实际删除 %d 个", deleted)
+	}
+}
+
+func TestReconcilerFailedDeleteDoesNotConsumeLimit(t *testing.T) {
+	store, _ := newReconcilerSnapshot(t, map[string]bool{"nvidia": true}, reconcilerProfileYAML, nil)
+
+	cases := []struct {
+		name  string
+		error error
+	}{
+		{name: "删除失败", error: apierrors.NewInternalError(io.ErrUnexpectedEOF)},
+		{name: "Pod 不存在", error: apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, "a")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset(
+				makePod("ns", "a", "repo:v1", map[string]string{config.ProfileAnnotationKey: "app"}, makeOwner("owner-a")),
+				makePod("ns", "b", "repo:v1", map[string]string{config.ProfileAnnotationKey: "app"}, makeOwner("owner-b")),
+				makePod("ns", "c", "repo:v1", map[string]string{config.ProfileAnnotationKey: "app"}, makeOwner("owner-c")),
+			)
+			client.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				deleteAction := action.(k8stesting.DeleteAction)
+				if deleteAction.GetName() == "a" {
+					return true, nil, tc.error
+				}
+				return false, nil, nil
+			})
+
+			reconciler := NewReconciler(client, store, ReconcilerOptions{MaxDeletionsPerRound: 1, BaselineDeleteCooldown: 5 * time.Minute}, discardLogger())
+			if err := reconciler.ReconcileOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			// a 的删除未成功不应计入上限，b 应在本轮被成功删除，c 受上限限制保留。
+			if podDeleted(t, client, "ns", "a") {
+				t.Fatal("a 的删除请求被模拟失败，不应从 fake client 中删除")
+			}
+			if !podDeleted(t, client, "ns", "b") {
+				t.Fatal("删除失败不应消耗单轮删除上限，b 应被删除")
+			}
+			if podDeleted(t, client, "ns", "c") {
+				t.Fatal("达到单轮删除上限后 c 应保留")
+			}
+		})
 	}
 }
 
