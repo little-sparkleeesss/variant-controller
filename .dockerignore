@@ -1,0 +1,7 @@
+.git
+.cache
+deploy
+README.md
+Dockerfile
+.dockerignore
+.github
