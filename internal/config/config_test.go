@@ -184,6 +184,24 @@ variants:
 	}
 }
 
+func TestParseProfileNonExtendedResources(t *testing.T) {
+	profile, err := ParseProfile([]byte(`
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          hugepages-2Mi: "512Mi"
+`), nil)
+	if err != nil {
+		t.Fatalf("hugepages 资源应合法: %v", err)
+	}
+	main := profile.Variants[0].Containers["main"]
+	if main.Limits["hugepages-2Mi"] != "512Mi" || main.Requests != nil {
+		t.Fatalf("hugepages 不应作为扩展资源补齐 requests: %+v", main)
+	}
+}
+
 func TestParseProfileValidationErrors(t *testing.T) {
 	caps := Capabilities{"gpu": {AnyOf: []Predicate{{}}}}
 	base := `
@@ -298,6 +316,28 @@ variants:
           "bad resource": "1"
 `,
 			want: "资源名",
+		},
+		"非标准裸资源名": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          gpu: "1"
+`,
+			want: "标准资源",
+		},
+		"requests 前缀伪装扩展资源": {
+			yaml: `
+variants:
+  - name: v1
+    containers:
+      main:
+        limits:
+          requests.nvidia.com/gpu: "1"
+`,
+			want: "扩展资源",
 		},
 		"扩展资源非整数": {
 			yaml: `

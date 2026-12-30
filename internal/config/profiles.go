@@ -197,7 +197,7 @@ func normalizeContainers(raw map[string]rawContainer) (map[string]ContainerOverr
 }
 
 // normalizeResources 校验并规范化 requests/limits。
-// 扩展资源（key 包含 "/"）要求 requests 与 limits 相等且为整数，只写一边时自动补齐另一边；
+// 扩展资源（非 kubernetes.io/ 前缀且不以 requests. 开头的限定名）要求 requests 与 limits 相等且为整数，只写一边时自动补齐另一边；
 // 其他资源只按配置保留对应字段，不互相补齐，但两边都配置时必须满足 requests <= limits。
 func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]string, map[string]string, error) {
 	reqQty, err := parseResourceList(rawRequests, "requests")
@@ -227,7 +227,7 @@ func normalizeResources(rawRequests, rawLimits map[string]string) (map[string]st
 		rq, hasReq := reqQty[name]
 		lq, hasLim := limQty[name]
 
-		if strings.Contains(name, "/") {
+		if isExtendedResource(name) {
 			if hasReq && hasLim && rq.Cmp(lq) != 0 {
 				return nil, nil, fmt.Errorf("扩展资源 %q 的 requests(%s) 与 limits(%s) 必须相等", name, rq.String(), lq.String())
 			}
@@ -273,7 +273,7 @@ func parseResourceList(raw map[string]string, field string) (map[string]resource
 		if k == "" {
 			return nil, fmt.Errorf("%s 中的资源名不能为空", field)
 		}
-		if errs := validation.IsQualifiedName(k); len(errs) > 0 {
+		if errs := validateContainerResourceName(k); len(errs) > 0 {
 			return nil, fmt.Errorf("%s 中的资源名 %q 非法: %s", field, k, strings.Join(errs, "; "))
 		}
 		q, err := resource.ParseQuantity(raw[k])
@@ -283,12 +283,51 @@ func parseResourceList(raw map[string]string, field string) (map[string]resource
 		if q.Sign() < 0 {
 			return nil, fmt.Errorf("%s[%q] 不能为负数: %s", field, k, raw[k])
 		}
-		if strings.Contains(k, "/") && !isIntegerQuantity(q) {
+		if isExtendedResource(k) && !isIntegerQuantity(q) {
 			return nil, fmt.Errorf("%s[%q] 扩展资源的值必须是整数: %s", field, k, raw[k])
 		}
 		quantities[k] = q
 	}
 	return quantities, nil
+}
+
+// validateContainerResourceName 与上游 K8s validateContainerResourceName 校验口径一致。
+func validateContainerResourceName(name string) []string {
+	if errs := validation.IsQualifiedName(name); len(errs) > 0 {
+		return errs
+	}
+	if !strings.Contains(name, "/") {
+		if !isStandardContainerResource(name) {
+			return []string{"必须是容器支持的标准资源类型 (cpu, memory, ephemeral-storage, hugepages-*) 或带域名前缀的完整限定名"}
+		}
+		return nil
+	}
+	if !isNativeResource(name) && !isExtendedResource(name) {
+		return []string{"不符合扩展资源命名规范 (不能以 requests. 开头)"}
+	}
+	return nil
+}
+
+// isNativeResource 与上游 helper.IsNativeResource 一致: 不含 "/" 或带 "kubernetes.io/" 命名空间前缀。
+func isNativeResource(name string) bool {
+	return !strings.Contains(name, "/") || strings.Contains(name, corev1.ResourceDefaultNamespacePrefix)
+}
+
+// isStandardContainerResource 与上游 helper.IsStandardContainerResourceName 一致。
+func isStandardContainerResource(name string) bool {
+	switch corev1.ResourceName(name) {
+	case corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage:
+		return true
+	}
+	return strings.HasPrefix(name, corev1.ResourceHugePagesPrefix)
+}
+
+// isExtendedResource 与上游 helper.IsExtendedResourceName 一致: 非原生资源, 不以 "requests." 开头且满足限定名规则。
+func isExtendedResource(name string) bool {
+	if isNativeResource(name) || strings.HasPrefix(name, corev1.DefaultResourceRequestsPrefix) {
+		return false
+	}
+	return len(validation.IsQualifiedName(corev1.DefaultResourceRequestsPrefix+name)) == 0
 }
 
 // isIntegerQuantity 判断 Quantity 是否为整数（与 Kubernetes 对扩展资源 "must be an integer" 的校验口径一致）。
