@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -341,6 +342,61 @@ func TestWebhookPanicFailOpenPreservesUID(t *testing.T) {
 	}
 	if resp.Patch != nil {
 		t.Fatal("panic 恢复后不应返回 patch")
+	}
+}
+
+func TestWebhookFailOpenPreservesUIDOnBadRequestBody(t *testing.T) {
+	handler := NewHandler(testStore(t, map[string]bool{}, "variants: []"), testLogger())
+
+	cases := []struct {
+		name string
+		body []byte
+		want types.UID
+	}{
+		{
+			name: "字段类型错误但 uid 已解析",
+			body: []byte(`{"request":{"uid":"uid-type-err","namespace":123,"operation":"CREATE"}}`),
+			want: "uid-type-err",
+		},
+		{
+			name: "字段类型错误且 uid 在出错字段之后",
+			body: []byte(`{"request":{"operation":"CREATE","object":{"metadata":{"labels":{"a":123}}},"uid":"uid-after-err"}}`),
+			want: "uid-after-err",
+		},
+		{
+			name: "请求体超 4MB 被截断",
+			body: []byte(strings.ReplaceAll(
+				`{"kind":"AdmissionReview","request":{"uid":"uid-truncated","operation":"CREATE","object":{"metadata":{"annotations":{"big":"`+"BIG"+`"}}}}`,
+				"BIG", strings.Repeat("x", 5<<20),
+			)),
+			want: "uid-truncated",
+		},
+		{
+			name: "uid 前存在嵌套字段需跳过",
+			body: []byte(`{"extra":{"a":[1,{"b":2}],"c":"request"},"request":{"metadata":{"x":1},"uid":"uid-skip"},"trailing":`),
+			want: "uid-skip",
+		},
+		{
+			name: "request 字段不是对象时提取不到 uid 仍 fail-open",
+			body: []byte(`{"request":"not-an-object"}`),
+			want: "",
+		},
+		{
+			name: "完全非法 JSON",
+			body: []byte("{invalid"),
+			want: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doRequest(t, handler, tc.body).Response
+			if !resp.Allowed || resp.Patch != nil {
+				t.Fatalf("应 fail-open 放行且不返回 patch: %+v", resp)
+			}
+			if resp.UID != tc.want {
+				t.Fatalf("期望 UID %q, 得到 %q", tc.want, resp.UID)
+			}
+		})
 	}
 }
 
